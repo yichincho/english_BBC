@@ -16,6 +16,9 @@ import java.util.concurrent.TimeUnit
 
 class AiException(message: String, val httpCode: Int = 0) : Exception(message)
 
+/** Carries an AI result together with the API-reported token usage for cost tracking. */
+data class AiResult<T>(val value: T, val usage: TokenUsage)
+
 /** [AiException.httpCode] for a reply that hit the token limit (not an HTTP status). */
 const val TRUNCATED = -1
 
@@ -108,6 +111,66 @@ fun parseLenientArray(text: String): List<Pair<String, String>> {
     return arr.mapObjects { it.optString("s") to it.optString("t") }
 }
 
+/**
+ * Extracts sentence translation objects from an AI reply, rescuing every complete `{...}` item inside `"items"`
+ * (or a bare JSON array) even if a very long whole-episode response was cut off mid-way.
+ */
+fun parseTranslationItems(raw: String): List<JSONObject> {
+    val clean = raw
+        .replace(Regex("(?s)<think>.*?</think>"), "")
+        .replace("<think>", "")
+        .replace(Regex("```(?:json)?"), "")
+        .trim()
+    if (clean.isEmpty()) return emptyList()
+
+    runCatching { JsonRescue.extract(raw) }.getOrNull()?.optJSONArray("items")?.let { arr ->
+        return arr.mapObjects { it }
+    }
+    if (clean.startsWith("[")) {
+        runCatching { JSONArray(clean) }.getOrNull()?.let { arr ->
+            return arr.mapObjects { it }
+        }
+    }
+
+    val itemsKey = Regex("\"items\"\\s*:\\s*\\[").find(clean)
+    val arrayStart = itemsKey?.range?.last ?: clean.indexOf('[').takeIf { it >= 0 } ?: return emptyList()
+    val rescued = mutableListOf<JSONObject>()
+    var depth = 0
+    var objStart = -1
+    var inString = false
+    var escaped = false
+    for (i in (arrayStart + 1) until clean.length) {
+        val ch = clean[i]
+        if (inString) {
+            when {
+                escaped -> escaped = false
+                ch == '\\' -> escaped = true
+                ch == '"' -> inString = false
+            }
+            continue
+        }
+        when (ch) {
+            '"' -> inString = true
+            '{' -> {
+                if (depth == 0) objStart = i
+                depth++
+            }
+            '}' -> if (depth > 0) {
+                depth--
+                if (depth == 0 && objStart >= 0) {
+                    val slice = clean.substring(objStart, i + 1)
+                    val parsed = runCatching { JSONObject(slice) }.getOrNull()
+                        ?: runCatching { JSONObject(slice.replace(Regex(",\\s*([}\\]])"), "$1")) }.getOrNull()
+                    if (parsed != null && parsed.has("i")) rescued += parsed
+                    objStart = -1
+                }
+            }
+            ']' -> if (depth == 0) break
+        }
+    }
+    return rescued
+}
+
 private fun extractJsonObject(text: String): JSONObject {
     val start = text.indexOf('{')
     val end = text.lastIndexOf('}')
@@ -122,6 +185,10 @@ private fun extractJsonObject(text: String): JSONObject {
 object Gemini {
     private const val BASE = "https://generativelanguage.googleapis.com"
     private const val WHO = "Gemini"
+
+    /** Gemini 4 / Helium models ignore custom sampling params; omit temperature per Google's migration guide. */
+    private fun isGemini4(model: String): Boolean =
+        model == "gemini-helium" || model.startsWith("gemini-4-")
 
     fun listModels(key: String): List<String> {
         val req = Request.Builder().url("$BASE/v1beta/models?pageSize=200").header("x-goog-api-key", key).build()
@@ -166,28 +233,30 @@ object Gemini {
         return info.getString("uri")
     }
 
-    private fun generate(
+    private fun generateWithUsage(
         key: String, model: String, body: JSONObject, timeoutSec: Long = 0, failOnTruncation: Boolean = false,
-    ): String {
+    ): AiResult<String> {
         val req = Request.Builder().url("$BASE/v1beta/models/$model:generateContent")
             .header("x-goog-api-key", key)
             .post(body.toString().toRequestBody(Http.JSON))
             .build()
         val resp = JSONObject(Http.execute(req, WHO, timeoutSec))
+        val usage = Pricing.parseGeminiUsage(resp)
         val candidate = resp.optJSONArray("candidates")?.optJSONObject(0)
             ?: throw AiException("Gemini 沒有回答（${resp.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()}）")
         if (failOnTruncation && candidate.optString("finishReason") == "MAX_TOKENS") {
             throw AiException("Gemini 的回覆太長，被截斷了", TRUNCATED)
         }
         val parts = candidate.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
-        return parts.mapObjects { it }.filter { !it.optBoolean("thought") }.joinToString("") { it.optString("text") }
+        val text = parts.mapObjects { it }.filter { !it.optBoolean("thought") }.joinToString("") { it.optString("text") }
+        return AiResult(text, usage)
     }
 
-    /** Transcribes one time range of an uploaded audio file into timed sentences. */
-    fun transcribeRange(
+    /** Transcribes one time range of an uploaded audio file into timed sentences, with token usage. */
+    fun transcribeRangeWithUsage(
         key: String, model: String, fileUri: String, mime: String,
         fromSec: Int, toSec: Int, context: String,
-    ): List<Sentence> {
+    ): AiResult<List<Sentence>> {
         fun mmss(sec: Int) = "%02d:%02d".format(sec / 60, sec % 60)
         val prompt = """
             Transcribe the spoken English in this audio word for word, but ONLY the part from ${mmss(fromSec)} to ${mmss(toSec)}.
@@ -208,32 +277,47 @@ object Gemini {
                     .put("t", JSONObject().put("type", "STRING")))
                 .put("required", JSONArray().put("s").put("t"))
         )
+        val config = JSONObject()
+            .put("responseMimeType", "application/json")
+            .put("responseSchema", schema)
+        if (!isGemini4(model)) config.put("temperature", 0)
         val body = JSONObject()
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray()
                 .put(JSONObject().put("fileData", JSONObject().put("mimeType", mime).put("fileUri", fileUri)))
                 .put(JSONObject().put("text", prompt)))))
-            .put("generationConfig", JSONObject()
-                .put("temperature", 0)
-                .put("responseMimeType", "application/json")
-                .put("responseSchema", schema))
+            .put("generationConfig", config)
 
         val slackMs = 5_000
-        return parseLenientArray(generate(key, model, body))
+        val res = generateWithUsage(key, model, body)
+        val list = parseLenientArray(res.value)
             .map { (s, t) -> Sentence(parseTimestampMs(s), t.trim()) }
             .filter { it.en.isNotEmpty() && it.startMs >= 0 && it.startMs >= fromSec * 1000L - slackMs && it.startMs <= toSec * 1000L + slackMs }
             .sortedBy { it.startMs }
+        return AiResult(list, res.usage)
     }
 
-    fun chatJson(
+    /** Transcribes one time range of an uploaded audio file into timed sentences. */
+    fun transcribeRange(
+        key: String, model: String, fileUri: String, mime: String,
+        fromSec: Int, toSec: Int, context: String,
+    ): List<Sentence> = transcribeRangeWithUsage(key, model, fileUri, mime, fromSec, toSec, context).value
+
+    fun chatJsonWithUsage(
         key: String, model: String, system: String, user: String, timeoutSec: Long = 0, failOnTruncation: Boolean = false,
-    ): String {
+    ): AiResult<String> {
+        val config = JSONObject().put("responseMimeType", "application/json")
+        if (!isGemini4(model)) config.put("temperature", 0.2)
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user")
                 .put("parts", JSONArray().put(JSONObject().put("text", user)))))
-            .put("generationConfig", JSONObject().put("temperature", 0.2).put("responseMimeType", "application/json"))
-        return generate(key, model, body, timeoutSec, failOnTruncation)
+            .put("generationConfig", config)
+        return generateWithUsage(key, model, body, timeoutSec, failOnTruncation)
     }
+
+    fun chatJson(
+        key: String, model: String, system: String, user: String, timeoutSec: Long = 0, failOnTruncation: Boolean = false,
+    ): String = chatJsonWithUsage(key, model, system, user, timeoutSec, failOnTruncation).value
 }
 
 /** DeepSeek and NVIDIA both speak the OpenAI chat-completions format. */
@@ -250,10 +334,10 @@ object OpenAiCompat {
         return data.mapObjects { it.optString("id") }.filter { it.isNotBlank() }.sorted()
     }
 
-    fun chat(
+    fun chatWithUsage(
         p: Provider, key: String, model: String, system: String, user: String,
         maxTokens: Int = 4096, timeoutSec: Long = 0, failOnTruncation: Boolean = false,
-    ): String {
+    ): AiResult<String> {
         val body = JSONObject()
             .put("model", model)
             .put("temperature", 0.2)
@@ -269,6 +353,7 @@ object OpenAiCompat {
             .post(body.toString().toRequestBody(Http.JSON))
             .build()
         val resp = JSONObject(Http.execute(req, p.label, timeoutSec))
+        val usage = Pricing.parseOpenAiUsage(resp)
         val choice = resp.optJSONArray("choices")?.optJSONObject(0) ?: throw AiException("${p.label} 沒有回答")
         // Reasoning models spend max_tokens on thinking first; a cut-off reply is never valid JSON, so say so.
         if (failOnTruncation && choice.optString("finish_reason") == "length") {
@@ -276,8 +361,14 @@ object OpenAiCompat {
         }
         val message = choice.optJSONObject("message") ?: throw AiException("${p.label} 沒有回答")
         // A JSON null reads back as the text "null" with optString.
-        return if (message.isNull("content")) "" else message.optString("content")
+        val text = if (message.isNull("content")) "" else message.optString("content")
+        return AiResult(text, usage)
     }
+
+    fun chat(
+        p: Provider, key: String, model: String, system: String, user: String,
+        maxTokens: Int = 4096, timeoutSec: Long = 0, failOnTruncation: Boolean = false,
+    ): String = chatWithUsage(p, key, model, system, user, maxTokens, timeoutSec, failOnTruncation).value
 }
 
 object Ai {
@@ -308,10 +399,21 @@ object Ai {
         if (current in models || models.isEmpty()) return current
         val pick = when (p) {
             Provider.GEMINI -> {
-                val unwanted = listOf("lite", "image", "tts", "live", "audio", "embedding", "robotics", "computer")
-                listOf("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-flash-latest")
-                    .firstOrNull { it in models }
-                    ?: models.filter { "flash" in it && unwanted.none { u -> u in it } }.maxOrNull()
+                val unwanted = listOf("lite", "image", "tts", "live", "audio", "embedding", "robotics", "computer", "transcribe", "decision")
+                listOf(
+                    "gemini-helium",
+                    "gemini-4-neon",
+                    "gemini-4-carbon",
+                    "gemini-4-hydrogen",
+                    "gemini-3.8-flash",
+                    "gemini-3.6-flash",
+                    "gemini-3.5-flash",
+                    "gemini-flash-latest",
+                ).firstOrNull { it in models }
+                    ?: models.filter {
+                        ("helium" in it || "neon" in it || "carbon" in it || "pro" in it || "flash" in it) &&
+                            unwanted.none { u -> u in it }
+                    }.maxOrNull()
             }
             Provider.NVIDIA -> models.filter { it.startsWith("deepseek-ai/deepseek-v") }.maxOrNull()
                 ?: models.firstOrNull { it.startsWith("z-ai/glm-") }
@@ -330,8 +432,9 @@ object Ai {
 只輸出 JSON，格式：{"items":[{"i":0,"v":["動詞"]}]}
 i 要跟輸入的一樣，每一句都要有，不可以漏；沒有動詞就給空陣列。"""
 
-    private const val TRANSLATE_SYSTEM = """你是幫台灣學生練英文聽力的老師。我會給你一個 JSON，裡面是 BBC 節目的英文句子。
-請把每一句翻成自然的繁體中文（台灣用語），並挑出 0 到 3 個對中級學習者比較難的單字或片語，附上簡短的繁體中文意思。
+    private const val TRANSLATE_SYSTEM = """你是幫台灣學生練英文聽力的老師。我會給你一個 JSON，裡面是 BBC 節目的英文逐字稿（通常是整集完整內容）。
+請先通讀全文，掌握節目主題、上下文脈絡、人名與專有名詞，再把每一句翻成自然、通順、前後文連貫的繁體中文（台灣用語）；同一人名與專有名詞在全文中譯法要保持一致。
+同時為每一句挑出 0 到 3 個對中級學習者比較難的單字或片語，附上簡短的繁體中文意思。
 v 列出這句英文裡的動詞：$VERB_RULE
 只輸出 JSON，格式：{"items":[{"i":0,"zh":"中文翻譯","words":[{"en":"單字","zh":"意思"}],"v":["動詞"]}]}
 i 要跟輸入的一樣，每一句都要有，不可以漏。"""
@@ -345,31 +448,57 @@ i 要跟輸入的一樣，每一句都要有，不可以漏。"""
 不得加入節目沒說的事實。
 只輸出 JSON，格式：{"topics":[{"start":0,"title":"英文標題","titleZh":"中文標題","points":[{"en":"English point","zh":"中文重點"}]}]}"""
 
-    /** One translation call may take this long before it counts as stuck. */
+    /** One small catch-up translation call may take this long before it counts as stuck. */
     const val TRANSLATE_TIMEOUT_SEC = 90L
+    /** Whole-episode translation processes an entire transcript at once, so give it generous time. */
+    const val WHOLE_TRANSLATE_TIMEOUT_SEC = 300L
 
-    /** Returns the sentences of [batch] with Chinese and vocabulary filled in; index = position in the transcript. */
-    fun translate(s: Settings, p: Provider, batch: List<IndexedValue<Sentence>>): Map<Int, Sentence> {
+    /**
+     * Returns the sentences of [batch] with Chinese and vocabulary filled in together with API token usage.
+     * When [wholeEpisode] is true (or [batch] is large), uses the longer timeout and rescues any complete items
+     * even if an unusually long output is cut off mid-JSON.
+     */
+    fun translateWithUsage(
+        s: Settings,
+        p: Provider,
+        batch: List<IndexedValue<Sentence>>,
+        wholeEpisode: Boolean = false,
+    ): AiResult<Map<Int, Sentence>> {
+        val large = wholeEpisode || batch.size > 20
+        val timeoutSec = if (large) WHOLE_TRANSLATE_TIMEOUT_SEC else TRANSLATE_TIMEOUT_SEC
+        val maxTokens = if (large) 8192 else 4096
         val user = JSONObject().put("sentences", batch.toJsonArray { JSONObject().put("i", it.index).put("en", it.value.en) }).toString()
-        val raw = if (p == Provider.GEMINI) Gemini.chatJson(s.key(p), s.model(p), TRANSLATE_SYSTEM, user, TRANSLATE_TIMEOUT_SEC)
-        else OpenAiCompat.chat(p, s.key(p), s.model(p), TRANSLATE_SYSTEM, user, timeoutSec = TRANSLATE_TIMEOUT_SEC)
+        val res = if (p == Provider.GEMINI) Gemini.chatJsonWithUsage(s.key(p), s.model(p), TRANSLATE_SYSTEM, user, timeoutSec)
+        else OpenAiCompat.chatWithUsage(p, s.key(p), s.model(p), TRANSLATE_SYSTEM, user, maxTokens = maxTokens, timeoutSec = timeoutSec)
+        val raw = res.value
         // Reasoning models may put their thinking, braces and all, in front of the answer.
         val reply = raw.replace(Regex("(?s)<think>.*?</think>"), "").trim()
 
-        val items = try {
-            extractJsonObject(reply).optJSONArray("items") ?: JSONArray()
-        } catch (e: AiException) {
-            val shown = reply.replace(Regex("\\s+"), " ").take(60)
-            throw AiException(if (shown.isEmpty()) "${p.label} 回了空白" else "${p.label} 的回答讀不懂：$shown…")
+        val items = parseTranslationItems(raw)
+        if (items.isEmpty()) {
+            val validEmpty = runCatching { JsonRescue.extract(raw).optJSONArray("items") != null }.getOrDefault(false)
+            if (!validEmpty) {
+                val shown = reply.replace(Regex("\\s+"), " ").take(60)
+                throw AiException(if (shown.isEmpty()) "${p.label} 回了空白" else "${p.label} 的回答讀不懂：$shown…")
+            }
         }
         val byIndex = batch.associate { it.index to it.value }
-        return items.mapObjects { it }.mapNotNull { o ->
+        val map = items.mapNotNull { o ->
             val original = byIndex[o.optInt("i", -1)] ?: return@mapNotNull null
             val words = (o.optJSONArray("words") ?: JSONArray()).mapObjects { Word(it.optString("en"), it.optString("zh")) }
                 .filter { it.en.isNotBlank() }
             o.optInt("i") to original.copy(zh = o.optString("zh"), words = words, verbs = verbsOf(o, original.en))
         }.toMap()
+        return AiResult(map, res.usage)
     }
+
+    /** Returns the sentences of [batch] with Chinese and vocabulary filled in; index = position in the transcript. */
+    fun translate(
+        s: Settings,
+        p: Provider,
+        batch: List<IndexedValue<Sentence>>,
+        wholeEpisode: Boolean = false,
+    ): Map<Int, Sentence> = translateWithUsage(s, p, batch, wholeEpisode).value
 
     /** Keeps only verbs that really are in the sentence; null when the reply had no "v" at all. */
     private fun verbsOf(o: JSONObject, english: String): List<String>? {

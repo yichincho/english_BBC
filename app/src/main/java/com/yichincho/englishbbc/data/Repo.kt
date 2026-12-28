@@ -29,8 +29,8 @@ data class FeedState(val loading: Boolean = false, val episodes: List<Episode> =
 /** App-wide state and the download → transcript → translation pipeline. */
 object Repo {
     private const val CHUNK_SEC = 600
-    /** Each round translates only what is still missing, in smaller batches so a model that skips or cuts off loses less. */
-    private val TRANSLATE_ROUNDS = listOf(10, 5)
+    /** Whole-episode translation runs first in one call; these batch sizes only catch up skipped or truncated lines. */
+    private val FALLBACK_BATCH_SIZES = listOf(40, 15)
 
     /** After this many batches in a row bring back no Chinese, translating stops and says why. */
     private const val MAX_FAILED_BATCHES = 3
@@ -75,9 +75,18 @@ object Repo {
         scope.launch { catalog.value = Catalog.load(File(filesDir, "models.json"), bundled) }
     }
 
-    /** Models to offer for [p]: the shared list's working ones first, else the built-in presets. */
-    fun presetModels(p: Provider): List<String> =
-        catalog.value?.get(p.name)?.choices()?.takeIf { it.isNotEmpty() } ?: PRESET_MODELS[p].orEmpty()
+    /** Models to offer for [p]: keeps newer built-in Gemini flagship presets alongside the shared list. */
+    fun presetModels(p: Provider): List<String> {
+        val spec = catalog.value?.get(p.name) ?: return PRESET_MODELS[p].orEmpty()
+        val failed = spec.models.filter { it.status == "fail" }.map { it.id }.toSet()
+        val fromCatalog = spec.choices()
+        val extras = if (p == Provider.GEMINI) {
+            PRESET_MODELS[p].orEmpty().filter { it !in failed && it !in fromCatalog }
+        } else {
+            emptyList()
+        }
+        return (extras + fromCatalog).ifEmpty { PRESET_MODELS[p].orEmpty() }
+    }
 
     fun audioFile(id: String) = File(filesDir, "audio/$id.mp3")
     private fun transcriptFile(id: String) = File(filesDir, "transcripts/$id.json")
@@ -416,13 +425,18 @@ object Repo {
         if (resumeAt > 0 && transcriptFile(id).exists()) {
             all += JSONArray(transcriptFile(id).readText()).mapObjects(::sentenceFromJson)
             from = resumeAt
+        } else {
+            updateItem(id) { copy(transcribeCostUsd = 0.0) }
         }
         // The marker goes down before any transcript text, so a partly written transcript is never taken for a whole one.
         progressFile(id).writeText(from.toString())
         while (from < total) {
             val to = min(from + CHUNK_SEC, total)
             setStage(id, "寫原稿 ${from * 100 / total}%")
-            val part = retrying { Gemini.transcribeRange(s.geminiKey, s.geminiModel, uri, mime, from, to, context) }
+            val partRes = retrying { Gemini.transcribeRangeWithUsage(s.geminiKey, s.geminiModel, uri, mime, from, to, context) }
+            val chunkCost = Pricing.costUsd(Provider.GEMINI, s.geminiModel, partRes.usage)
+            if (chunkCost > 0.0) updateItem(id) { copy(transcribeCostUsd = transcribeCostUsd + chunkCost) }
+            val part = partRes.value
             val lastStart = all.lastOrNull()?.startMs ?: -1
             // Timestamps are whole seconds, so short sentences can share one; nudge them apart to keep the order strict.
             for (sentence in part.filter { it.startMs > lastStart }) {
@@ -442,9 +456,9 @@ object Repo {
     }
 
     /**
-     * Translates every sentence that has no Chinese yet. Models sometimes skip sentences or send back a reply
-     * that is cut off, so after each round whatever is still blank is sent again in smaller batches.
-     * Settings are read again for every batch, so switching the model in Settings takes effect right away.
+     * Translates the whole episode in one request first so the model has full context across every story and speaker.
+     * If any sentences are skipped or a model with a smaller output cap cuts off mid-way, only the remaining blank
+     * sentences are sent in follow-up catch-up batches. Settings are re-read before each call so model switches take effect.
      */
     private suspend fun translateMissing(id: String) {
         if (settings.value.translatorProvider() == null) return
@@ -452,48 +466,74 @@ object Repo {
         updateItem(id) { withCounts(list) }
         var failedInARow = 0
         var lastProblem = ""
-        TRANSLATE_ROUNDS.forEachIndexed { round, batchSize ->
+
+        suspend fun runBatch(
+            batch: List<IndexedValue<Sentence>>,
+            wholeEpisode: Boolean,
+            stageTitle: (Settings, Provider, Int, Long) -> String,
+        ): Boolean {
+            val s = settings.value
+            val provider = s.translatorProvider() ?: return false
+            val model = s.model(provider)
+            val done = list.count { it.zh.isNotBlank() }
+            var problem = ""
+            val translatedRes = coroutineScope {
+                val started = System.currentTimeMillis()
+                val ticker = launch {
+                    while (true) {
+                        val waited = (System.currentTimeMillis() - started) / 1000
+                        val prev = if (lastProblem.isEmpty()) "" else "\n前一次：$lastProblem"
+                        setStage(id, stageTitle(s, provider, done, waited) + prev)
+                        delay(1000)
+                    }
+                }
+                try {
+                    retrying { Ai.translateWithUsage(s, provider, batch, wholeEpisode = wholeEpisode) }
+                } catch (e: AiException) {
+                    // A bad key or an empty quota will not fix itself; anything else can fall back to catch-up batches.
+                    if (e.httpCode in setOf(400, 401, 403, 404, 410)) throw AiException("原稿好了，但翻譯失敗：${e.message}")
+                    problem = e.message.orEmpty()
+                    AiResult(emptyMap<Int, Sentence>(), TokenUsage())
+                } finally {
+                    ticker.cancel()
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            val callCost = Pricing.costUsd(provider, model, translatedRes.usage)
+            if (callCost > 0.0) updateItem(id) { copy(translateCostUsd = translateCostUsd + callCost) }
+            val useful = translatedRes.value.filterValues { it.zh.isNotBlank() }
+            if (useful.isEmpty()) {
+                lastProblem = problem.ifEmpty { "${provider.label} 回了，但沒有翻到這些句子" }
+                if (!wholeEpisode && ++failedInARow >= MAX_FAILED_BATCHES) {
+                    throw AiException("中文翻了 $done/${list.size} 句，連續 $MAX_FAILED_BATCHES 批沒有進展。最後一次：$lastProblem。可以到設定換型號，再按「補翻譯」")
+                }
+                return true
+            }
+            failedInARow = 0
+            lastProblem = ""
+            list = list.mapIndexed { i, sentence -> useful[i] ?: sentence }
+            saveTranscript(id, list)
+            return true
+        }
+
+        // Pass 1: send every untranslated sentence together as a single whole-episode request.
+        val initialMissing = list.withIndex().filter { it.value.zh.isBlank() }
+        if (initialMissing.isEmpty()) return
+        if (!runBatch(initialMissing, wholeEpisode = true) { s, provider, done, waited ->
+                val head = if (done == 0) "翻成中文（整篇 ${initialMissing.size} 句）" else "翻成中文（補翻 ${initialMissing.size} 句）"
+                "$head\n${provider.label}（${s.model(provider)}）整篇翻譯中 $waited 秒（已完成 $done/${list.size}）"
+            }
+        ) return
+
+        // Catch-up passes: only run if anything was skipped or truncated in the whole-episode pass.
+        FALLBACK_BATCH_SIZES.forEachIndexed { round, batchSize ->
             val missing = list.withIndex().filter { it.value.zh.isBlank() }
             if (missing.isEmpty()) return
             for (batch in missing.chunked(batchSize)) {
-                val s = settings.value
-                val provider = s.translatorProvider() ?: return
-                val done = list.count { it.zh.isNotBlank() }
-                var problem = ""
-                val translated = coroutineScope {
-                    val started = System.currentTimeMillis()
-                    val ticker = launch {
-                        while (true) {
-                            val waited = (System.currentTimeMillis() - started) / 1000
-                            val problem = if (lastProblem.isEmpty()) "" else "\n上一批：$lastProblem"
-                            setStage(id, "翻成中文 $done/${list.size} 句\n第 ${round + 1} 輪 · ${provider.label} 回覆中 $waited 秒$problem")
-                            delay(1000)
-                        }
+                if (!runBatch(batch, wholeEpisode = false) { s, provider, done, waited ->
+                        "翻成中文 $done/${list.size} 句\n補翻剩餘 ${missing.size} 句（第 ${round + 1} 輪 · ${provider.label} ${s.model(provider)}）$waited 秒"
                     }
-                    try {
-                        retrying { Ai.translate(s, provider, batch) }
-                    } catch (e: AiException) {
-                        // A bad key or an empty quota will not fix itself; anything else is worth another batch.
-                        if (e.httpCode in setOf(400, 401, 403, 404, 410)) throw AiException("原稿好了，但翻譯失敗：${e.message}")
-                        problem = e.message.orEmpty()
-                        emptyMap<Int, Sentence>()
-                    } finally {
-                        ticker.cancel()
-                    }
-                }
-                currentCoroutineContext().ensureActive()
-                val useful = translated.filterValues { it.zh.isNotBlank() }
-                if (useful.isEmpty()) {
-                    lastProblem = problem.ifEmpty { "${provider.label} 回了，但沒有翻到這幾句" }
-                    if (++failedInARow >= MAX_FAILED_BATCHES) {
-                        throw AiException("中文翻了 $done/${list.size} 句，連續 $MAX_FAILED_BATCHES 批沒有進展。最後一次：$lastProblem。可以到設定換型號，再按「補翻譯」")
-                    }
-                    continue
-                }
-                failedInARow = 0
-                lastProblem = ""
-                list = list.mapIndexed { i, sentence -> useful[i] ?: sentence }
-                saveTranscript(id, list)
+                ) return
             }
         }
         val left = list.count { it.zh.isBlank() }

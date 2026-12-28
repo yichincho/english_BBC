@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yichincho.englishbbc.BuildConfig
 import com.yichincho.englishbbc.data.LibraryItem
+import com.yichincho.englishbbc.data.Pricing
 import com.yichincho.englishbbc.data.Repo
 import com.yichincho.englishbbc.data.Settings
 import com.yichincho.englishbbc.data.SpeedRule
@@ -202,6 +203,10 @@ private fun FeaturedCard(item: LibraryItem, stage: String?, speed: Float, onOpen
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             EpisodeStatus(item, stage)
+            val costText = Pricing.episodeCostSummary(item)
+            if (costText.isNotEmpty()) {
+                Text(costText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (stage != null && stageDetail(stage).isNotEmpty()) {
                 Text(stageDetail(stage), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -237,7 +242,11 @@ private fun EpisodeRow(item: LibraryItem, stage: String?, onOpen: () -> Unit, on
             Text(item.episode.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 EpisodeStatus(item, stage)
-                Text("聽過 ${item.listenCount} 次", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val meta = buildString {
+                    append("聽過 ${item.listenCount} 次")
+                    if (item.hasCost) append(" · ${Pricing.fmtUsd(item.totalCostUsd)}")
+                }
+                Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         IconButton(onClick = onRemove) {

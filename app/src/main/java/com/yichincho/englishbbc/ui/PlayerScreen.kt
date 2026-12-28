@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yichincho.englishbbc.data.LibraryItem
+import com.yichincho.englishbbc.data.Pricing
 import com.yichincho.englishbbc.data.Repo
 import com.yichincho.englishbbc.data.Sentence
 import com.yichincho.englishbbc.data.Settings
@@ -142,6 +143,16 @@ fun PlayerScreen(
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
         TopBar(item.episode.title, speed, autoSpeed, player, onBack)
+
+        val costText = Pricing.episodeCostSummary(item)
+        if (costText.isNotEmpty()) {
+            Text(
+                costText,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {

@@ -32,8 +32,13 @@ data class LibraryItem(
     /** Sentences in the transcript, and how many of them have Chinese. */
     val sentenceCount: Int = 0,
     val translatedCount: Int = 0,
+    /** Accumulated USD cost for audio transcription (聽譯) and whole-episode Chinese translation (翻譯). */
+    val transcribeCostUsd: Double = 0.0,
+    val translateCostUsd: Double = 0.0,
 ) {
     val translationComplete get() = sentenceCount > 0 && translatedCount >= sentenceCount
+    val totalCostUsd get() = transcribeCostUsd + translateCostUsd
+    val hasCost get() = transcribeCostUsd > 0.0 || translateCostUsd > 0.0
 }
 
 data class Word(val en: String, val zh: String)
@@ -92,6 +97,7 @@ fun LibraryItem.toJson(): JSONObject = JSONObject()
     .put("listenCount", listenCount).put("lastPositionMs", lastPositionMs)
     .put("hasAudio", hasAudio).put("hasTranscript", hasTranscript).put("error", error)
     .put("sentenceCount", sentenceCount).put("translatedCount", translatedCount)
+    .put("transcribeCostUsd", transcribeCostUsd).put("translateCostUsd", translateCostUsd)
 
 fun libraryItemFromJson(o: JSONObject) = LibraryItem(
     episode = episodeFromJson(o.getJSONObject("episode")),
@@ -103,6 +109,8 @@ fun libraryItemFromJson(o: JSONObject) = LibraryItem(
     error = o.optString("error"),
     sentenceCount = o.optInt("sentenceCount"),
     translatedCount = o.optInt("translatedCount"),
+    transcribeCostUsd = o.optDouble("transcribeCostUsd", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+    translateCostUsd = o.optDouble("translateCostUsd", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
 )
 
 fun Sentence.toJson(): JSONObject = JSONObject()

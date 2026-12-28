@@ -28,37 +28,55 @@ fun migrateLegacyDeepSeekModel(model: String): String = when (model) {
     else -> model
 }
 
+/** Retired Gemini model IDs that should always migrate to the current default. */
+fun migrateLegacyGeminiModel(model: String): String = when (model) {
+    "gemini-3.7-flash", "gemini-2.5-flash", "gemini-2.5-pro" -> DEFAULT_GEMINI_MODEL
+    else -> model
+}
+
+/** Older Flash defaults upgraded once so existing installs move to the stronger model automatically. */
+private val AUTO_UPGRADE_GEMINI_MODELS = setOf(
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-flash-latest",
+)
+
+const val DEFAULT_GEMINI_MODEL = "gemini-helium"
+
 /**
  * Models offered as one-tap choices before the key has been tested. NVIDIA's free endpoints change almost
  * weekly (checked 2026-10), so Settings can probe each one; the order puts the steadiest first.
  */
 val PRESET_MODELS: Map<Provider, List<String>> = mapOf(
     Provider.NVIDIA to listOf(
-        "deepseek-ai/deepseek-v4.1-flash",
         "z-ai/glm-5.3-flash",
         "minimaxai/minimax-m3.1-flash",
+        "moonshotai/kimi-k3.1-pro",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "nvidia/nemotron-3-ultra-550b-a55b",
-        "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "google/gemma-4-31b-it",
-        "openai/gpt-oss-20b",
-        "mistralai/mistral-large-4-1t-a52b",
         "stepfun-ai/step-5-preview",
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3.5-bolt-e4b",
     ),
     Provider.GEMINI to listOf(
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-4-carbon",
         "gemini-3.8-flash",
-        "gemini-3.7-flash",
         "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-flash-latest",
         "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
         "gemma-4-31b-it",
     ),
 )
 
 data class Settings(
     val geminiKey: String = "",
-    val geminiModel: String = "gemini-3.7-flash",
+    val geminiModel: String = DEFAULT_GEMINI_MODEL,
     val nvidiaKey: String = "",
     val nvidiaModel: String = "deepseek-ai/deepseek-v4.1-flash",
     val deepseekKey: String = "",
@@ -102,10 +120,10 @@ data class Settings(
         Provider.DEEPSEEK -> copy(deepseekModel = v)
     }
 
-    /** Which provider translates: the chosen one if it has a key, otherwise the first that does. */
+    /** Which provider translates: the chosen one if it has a key, otherwise Gemini first for whole-episode quality. */
     fun translatorProvider(): Provider? {
         val chosen = Provider.entries.firstOrNull { it.name == translator && key(it).isNotBlank() }
-        return chosen ?: listOf(Provider.DEEPSEEK, Provider.NVIDIA, Provider.GEMINI).firstOrNull { key(it).isNotBlank() }
+        return chosen ?: listOf(Provider.GEMINI, Provider.DEEPSEEK, Provider.NVIDIA).firstOrNull { key(it).isNotBlank() }
     }
 
     fun allFeeds(): List<Feed> = DEFAULT_FEEDS + customFeeds
@@ -122,6 +140,19 @@ class SettingsStore(context: Context) {
         val oldDeepSeek = prefs.getString("deepseekModel", d.deepseekModel)!!
         val migratedDeepSeek = migrateLegacyDeepSeekModel(oldDeepSeek)
         if (migratedDeepSeek != oldDeepSeek) prefs.edit().putString("deepseekModel", migratedDeepSeek).apply()
+        val oldGemini = prefs.getString("geminiModel", d.geminiModel)!!
+        val upgradedOnce = prefs.getBoolean("geminiModelUpgradedV2", false)
+        val migratedGemini = if (!upgradedOnce && oldGemini in AUTO_UPGRADE_GEMINI_MODELS) {
+            DEFAULT_GEMINI_MODEL
+        } else {
+            migrateLegacyGeminiModel(oldGemini)
+        }
+        if (!upgradedOnce || migratedGemini != oldGemini) {
+            prefs.edit()
+                .putString("geminiModel", migratedGemini)
+                .putBoolean("geminiModelUpgradedV2", true)
+                .apply()
+        }
         if (!prefs.contains("cycleStartEpochDay")) {
             prefs.edit().putLong("cycleStartEpochDay", LocalDate.now().toEpochDay()).apply()
         }
@@ -129,11 +160,11 @@ class SettingsStore(context: Context) {
             .mapObjects { Feed(it.optString("title"), it.optString("url")) }
         return Settings(
             geminiKey = prefs.getString("geminiKey", d.geminiKey)!!,
-            geminiModel = prefs.getString("geminiModel", d.geminiModel)!!,
+            geminiModel = migratedGemini,
             nvidiaKey = prefs.getString("nvidiaKey", d.nvidiaKey)!!,
             nvidiaModel = prefs.getString("nvidiaModel", d.nvidiaModel)!!,
             deepseekKey = prefs.getString("deepseekKey", d.deepseekKey)!!,
-            deepseekModel = migrateLegacyDeepSeekModel(prefs.getString("deepseekModel", d.deepseekModel)!!),
+            deepseekModel = migratedDeepSeek,
             translator = prefs.getString("translator", d.translator)!!,
             nightStartMinute = prefs.getInt("nightStartMinute", d.nightStartMinute),
             dayStartMinute = prefs.getInt("dayStartMinute", d.dayStartMinute),

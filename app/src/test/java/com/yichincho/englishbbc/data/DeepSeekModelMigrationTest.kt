@@ -29,9 +29,10 @@ class DeepSeekModelMigrationTest {
         assertEquals("deepseek-flash", Ai.suggestModel(Provider.DEEPSEEK, available, "not-listed"))
     }
 
-    @Test fun geminiSuggestionPrefersFlash37ThenOlderFlash() {
-        assertEquals("gemini-3.7-flash", Ai.suggestModel(Provider.GEMINI, listOf("gemini-3.8-flash", "gemini-3.7-flash"), "gone"))
-        assertEquals("gemini-3.5-flash", Ai.suggestModel(Provider.GEMINI, listOf("gemini-3.8-flash", "gemini-3.5-flash"), "gone"))
+    @Test fun geminiSuggestionPrefersStrongerGemini4ThenFlash() {
+        assertEquals("gemini-helium", Ai.suggestModel(Provider.GEMINI, listOf("gemini-3.8-flash", "gemini-helium"), "gone"))
+        assertEquals("gemini-4-neon", Ai.suggestModel(Provider.GEMINI, listOf("gemini-3.8-flash", "gemini-4-neon"), "gone"))
+        assertEquals("gemini-3.8-flash", Ai.suggestModel(Provider.GEMINI, listOf("gemini-3.8-flash", "gemini-3.5-flash"), "gone"))
     }
 
     @Test fun nvidiaFallsBackToGlmWhenNoDeepSeek() {

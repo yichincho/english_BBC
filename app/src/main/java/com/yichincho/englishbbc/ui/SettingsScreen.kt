@@ -177,7 +177,7 @@ private fun SettingsCard(content: @Composable () -> Unit) {
 }
 
 private fun purposeOf(p: Provider) = when (p) {
-    Provider.GEMINI -> "聽聲音、寫原稿（一定要有）"
+    Provider.GEMINI -> "聽聲音、寫原稿、整篇翻譯與重點整理（一定要有）"
     Provider.NVIDIA -> "翻中文、解釋單字（免費金鑰，可選型號）"
     Provider.DEEPSEEK -> "翻中文、解釋單字（DeepSeek 官方）"
 }

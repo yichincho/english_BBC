@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-11-14",
+  "updatedAt": "2026-12-28",
   "providers": {
     "GEMINI": {
       "label": "Gemini",
@@ -8,14 +8,31 @@
       "baseUrl": "https://generativelanguage.googleapis.com",
       "keyEnv": "GEMINI_API_KEY",
       "discover": [
+        "helium",
+        "gemini-4-",
         "flash",
         "gemma"
       ],
-      "recommended": "gemini-3.8-flash",
+      "recommended": "gemini-helium",
       "models": [
         {
+          "id": "gemini-helium",
+          "note": "Gemini 4 general-purpose model (Free & Paid tier, 1M context)",
+          "status": "unknown"
+        },
+        {
+          "id": "gemini-4-neon",
+          "note": "Frontier reasoning model (Paid tier)",
+          "status": "unknown"
+        },
+        {
+          "id": "gemini-4-carbon",
+          "note": "Strongest reasoning flagship (Paid tier)",
+          "status": "unknown"
+        },
+        {
           "id": "gemini-3.8-flash",
-          "note": "Current primary Flash model on Google AI Studio Free tier",
+          "note": "Previous primary Flash model on Google AI Studio Free tier",
           "status": "unknown"
         },
         {
@@ -34,21 +51,8 @@
           "status": "unknown"
         },
         {
-          "id": "gemini-3.1-flash-lite",
-          "status": "unknown"
-        },
-        {
-          "id": "gemini-3-flash-preview",
-          "status": "unknown"
-        },
-        {
           "id": "gemma-4-31b-it",
           "note": "Google open-weights 31B instruction-tuned",
-          "status": "unknown"
-        },
-        {
-          "id": "gemini-3.7-flash",
-          "note": "Deprecated: auto-routed to gemini-3.8-flash",
           "status": "unknown"
         }
       ]
